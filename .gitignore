@@ -1,0 +1,9 @@
+Build/
+out/
+.cache/
+__pycache__/
+*.pyc
+*.fd
+*.efi
+*.img
+.DS_Store

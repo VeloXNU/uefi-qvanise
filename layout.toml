@@ -1,0 +1,18 @@
+# Host compile/link inputs verified against the Android capture.
+# Before hardware use, verify the ranges against the real incoming ABL handoff.
+[allocation.firmware]
+base = 0xa7100000
+size = 0x300000
+
+[allocation.stack]
+base = 0xa760d000
+size = 0x40000
+
+[allocation.heap]
+base = 0xb8000000
+size = 0x16c00000
+
+# Read-only FDT pages from the measured ABL x0. Live FDT must fit this window.
+[incoming_fdt]
+base = 0xb740b000
+size = 0xbf000

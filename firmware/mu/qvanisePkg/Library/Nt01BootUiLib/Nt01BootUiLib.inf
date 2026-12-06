@@ -1,0 +1,18 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = Nt01BootUiLib
+  FILE_GUID = 62A50A78-80C7-4D2D-948C-32F9E6036E76
+  MODULE_TYPE = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = Nt01BootUiLib
+
+[Sources]
+  boot_ui.c
+  boot_ui_context.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib

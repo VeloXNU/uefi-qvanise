@@ -1,0 +1,49 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = Nt01ProbeBds
+  FILE_GUID = DAD8146B-D036-44E5-8FF2-955D487C253D
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = Nt01ProbeBdsInitialize
+
+[Sources]
+  Nt01DxeCheckpoint.h
+  Nt01ProbeBds.c
+  Nt01VirtWdt.c
+  Nt01XnuBoot.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MsGraphicsPkg/MsGraphicsPkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[LibraryClasses]
+  DxeServicesTableLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  MemoryAllocationLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+  DxeServicesLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  TimerLib
+  PrintLib
+  SerialPortLib
+  BootGraphicsLib
+  MemoryMapHelperLib
+  Nt01BootUiLib
+
+[Protocols]
+  gEfiBdsArchProtocolGuid ## PRODUCES
+  gEfiGraphicsOutputProtocolGuid ## CONSUMES
+  gEfiResetArchProtocolGuid ## CONSUMES
+  gEfiBlockIoProtocolGuid ## PRODUCES
+  gEfiDevicePathProtocolGuid ## PRODUCES
+  gEfiSimpleFileSystemProtocolGuid ## CONSUMES
+  gEfiDiskIoProtocolGuid ## CONSUMES
+
+[Depex]
+  TRUE

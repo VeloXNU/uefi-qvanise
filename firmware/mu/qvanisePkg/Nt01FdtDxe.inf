@@ -1,0 +1,27 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = Nt01FdtDxe
+  FILE_GUID = C67D8F75-6368-4F09-9161-9E0A717BFF4A
+  MODULE_TYPE = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT = Nt01FdtInitialize
+
+[Sources]
+  Nt01FdtDxe.c
+  DiagnosticLayout.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
+
+[LibraryClasses]
+  HobLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gFdtTableGuid
+  gSiliciumEntryArgHobGuid
+
+[Depex]
+  TRUE

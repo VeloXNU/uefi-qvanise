@@ -1,0 +1,17 @@
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = QvaniseMemoryMapLib
+  FILE_GUID = 2076B74E-6E03-45D8-941F-F3D06DA50CFC
+  MODULE_TYPE = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS = MemoryMapLib
+
+[Sources]
+  MemoryMapLib.c
+  DiagnosticLayout.h
+  UsbKnownRegions.inc
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  SiliciumPkg/SiliciumPkg.dec
