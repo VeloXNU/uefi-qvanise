@@ -1,5 +1,5 @@
 {
-  "repository": "https://github.com/VeloXNU/uefi-qvanise.git",
+  "repository": "https://github.com/VeloXNU/VeloBootUI.git",
   "commit": "38e78a4",
   "files": [
     "include/boot_ui.h",
