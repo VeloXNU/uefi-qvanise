@@ -13,6 +13,8 @@
 #include "Nt01VirtWdt.h"
 #include "Nt01XnuBoot.h"
 #include "Nt01FbLog.h"
+#define QUL_USE_EDK2_TYPES 1
+#include "QulFwLog.h"
 #include <Library/PrintLib.h>
 #include <Library/TimerLib.h>
 #include <Library/SerialPortLib.h>
@@ -87,6 +89,68 @@
 
 #define NT01_GUARD_MARK_BASE 0xD7EAE000ULL
 #define NT01_GUARD_MARK_TAG  0x4E54311CU
+
+#define NT01_QUL_ARENA_BASE  0xD7EC0000ULL
+#define NT01_QUL_ARENA_BYTES 0x000C0000U
+#define NT01_QUL_FW_BYTES    0x00010000U
+#define NT01_QUL_KERN_BYTES  0x00060000U
+#define NT01_QUL_IOS_BYTES   0x00040000U
+
+STATIC QulFwLog mQulFwLog;
+STATIC BOOLEAN  mQulFwReady = FALSE;
+STATIC UINT64   mQulFwT0    = 0;
+STATIC UINT64   mQulFwHz    = 19200000ULL;
+
+STATIC VOID
+Nt01QulFwInitOnce (
+  VOID
+  )
+{
+  UINT32  Tag;
+  UINT64  Start = 0;
+  UINT64  End   = 0;
+  UINT64  Freq;
+
+  if (mQulFwReady) {
+    return;
+  }
+  Tag = *(const volatile UINT32 *)(UINTN)(NT01_CHECKPOINT_BASE + 0x1F0U);
+  Freq = GetPerformanceCounterProperties (&Start, &End);
+  if (Freq != 0) {
+    mQulFwHz = Freq;
+  }
+  mQulFwT0 = GetPerformanceCounter ();
+  if (qul_fw_log_init (
+        &mQulFwLog,
+        (VOID *)(UINTN)NT01_QUL_ARENA_BASE,
+        NT01_QUL_ARENA_BYTES,
+        (UINT64)Tag,
+        NT01_QUL_FW_BYTES,
+        NT01_QUL_KERN_BYTES,
+        NT01_QUL_IOS_BYTES
+        )) {
+    mQulFwReady = TRUE;
+    qul_fw_log_line (&mQulFwLog, 0ULL, "QcomUsbLink UEFI firmware arena ready");
+    WriteBackDataCacheRange ((VOID *)(UINTN)NT01_QUL_ARENA_BASE, NT01_QUL_ARENA_BYTES);
+  }
+}
+
+STATIC VOID
+Nt01QulFwMirrorLine (
+  IN CONST CHAR8  *Line
+  )
+{
+  if (!mQulFwReady) {
+    Nt01QulFwInitOnce ();
+  }
+  if (mQulFwReady && Line != NULL) {
+    qul_fw_log_write (&mQulFwLog, Line, AsciiStrLen (Line));
+    WriteBackDataCacheRange (
+      (VOID *)(UINTN)NT01_QUL_ARENA_BASE,
+      sizeof (QulSharedArenaHeader) + sizeof (QulLogStreamHeader) + NT01_QUL_FW_BYTES
+      );
+  }
+}
 
 VOID
 Nt01GuardMark (
@@ -228,24 +292,34 @@ Nt01FbLog (
   )
 {
   CHAR8    Message[192];
-
+  CHAR8    LineBuf[224];
+  CHAR8    *Line;
   VA_LIST  Marker;
   UINT64   Now;
+  UINT64   BaseT0;
+  UINT64   Hz;
   UINT32   Seconds;
   UINT32   Millis;
 
-  if (!mFbReady) {
-    return;
+  Nt01QulFwInitOnce ();
+  BaseT0 = mFbReady ? mFbT0 : mQulFwT0;
+  Hz = mFbReady ? mFbHz : mQulFwHz;
+  if (Hz == 0) {
+    Hz = 19200000ULL;
   }
   Now = GetPerformanceCounter ();
-  Millis = (UINT32)(((Now - mFbT0) * 1000) / mFbHz);
+  Millis = (UINT32)(((Now - BaseT0) * 1000) / Hz);
   Seconds = Millis / 1000;
   Millis %= 1000;
   VA_START (Marker, Fmt);
   AsciiVSPrint (Message, sizeof (Message), Fmt, Marker);
   VA_END (Marker);
-  CHAR8 *Line = mFirmwareMessages[mFbLogCount % ARRAY_SIZE (mFirmwareMessages)];
-  AsciiSPrint (Line, sizeof (mFirmwareMessages[0]), "[%5u.%03u] %a\n", Seconds, Millis, Message);
+  Line = mFbReady ? mFirmwareMessages[mFbLogCount % ARRAY_SIZE (mFirmwareMessages)] : LineBuf;
+  AsciiSPrint (Line, sizeof (LineBuf), "[%5u.%03u] %a\n", Seconds, Millis, Message);
+  Nt01QulFwMirrorLine (Line);
+  if (!mFbReady) {
+    return;
+  }
   ++mFbLogCount;
 #if NT01_FB_LOGO
   Nt01StagePush (Line);
@@ -262,6 +336,7 @@ Nt01FbInit (
   UINT64 Start = 0;
   UINT64 End = 0;
 
+  Nt01QulFwInitOnce ();
   if (mFbReady) {
     return;
   }
@@ -611,6 +686,7 @@ ProbeBdsEntry (IN EFI_BDS_ARCH_PROTOCOL *This)
 #if NT01_FB_LOGO
   Nt01GuardMark (9, mFbFilled, 0, 0, 0, 0, 0);
 #endif
+  Nt01QulFwInitOnce ();
 #if NT01_FB_LOG
   Nt01FbLog ("Entering Nt01XnuBoot");
 #endif
