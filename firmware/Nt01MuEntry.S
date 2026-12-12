@@ -191,6 +191,70 @@ Publish:
     movk w10, #0x4e54, lsl #16
     str w10, [x9, #32]
 #endif
+#if defined(NT01_GUARD_RELOCATE_FDT)
+    /* Relocate incoming FDT to hardcoded NT01_FDT_BASE (FDT_ADDRESS) if needed,
+     * preserving x5 (FD_BASE), x1, x2, x3, x18, x30, sp. */
+    ldr x6, FdtAddr
+    cmp x0, x6
+    b.eq FdtRelocDone
+    ldr w7, [x0, #0]
+    rev w7, w7
+    mov w8, #0xfeed
+    movk w8, #0xd00d, lsl #16
+    cmp w7, w8
+    b.ne FdtRelocDone
+    ldr w7, [x0, #4]
+    rev w7, w7
+    cmp x7, #40
+    b.lo FdtRelocDone
+    ldr x8, FdtMaxBytes
+    cmp x7, x8
+    b.hi FdtRelocDone
+    add x7, x7, #15
+    bic x7, x7, #15
+    mov x11, x7
+    cmp x0, x6
+    b.hi FdtCopyFwd
+    add x8, x0, x7
+    cmp x8, x6
+    b.ls FdtCopyFwd
+    add x4, x0, x11
+    add x8, x6, x11
+FdtCopyBackLoop:
+    ldp x9, x10, [x4, #-16]!
+    stp x9, x10, [x8, #-16]!
+    subs x7, x7, #16
+    b.ne FdtCopyBackLoop
+    b FdtCacheClean
+FdtCopyFwd:
+    mov x4, x0
+    mov x8, x6
+FdtCopyFwdLoop:
+    ldp x9, x10, [x4], #16
+    stp x9, x10, [x8], #16
+    subs x7, x7, #16
+    b.ne FdtCopyFwdLoop
+FdtCacheClean:
+    add x7, x6, x11
+    mrs x9, ctr_el0
+    ubfx x9, x9, #16, #4
+    mov x8, #4
+    lsl x9, x8, x9
+    mov x8, x6
+FdtCleanLoop:
+    dc cvac, x8
+    add x8, x8, x9
+    cmp x8, x7
+    b.lo FdtCleanLoop
+    dsb sy
+    mov x0, x6
+#if defined(NT01_GUARD_CHECKPOINT)
+    ldr x9, CheckpointBase
+    str w0, [x9, #0x88]
+    str w11, [x9, #0x8c]
+#endif
+FdtRelocDone:
+#endif
 #if defined(NT01_GUARD_STOCK_AFTER_COPY)
     /* v10 self-check: the FD copy above happened, but do not execute it.
      * Reuse the existing Stock continuation (same registers/SP/state as a
@@ -239,6 +303,10 @@ FdBase:
     .quad FDT_ADDRESS, EXPECTED_EL, FDT_BYTES
 CheckpointBase:
     .quad CHECKPOINT_BASE
+FdtAddr:
+    .quad FDT_ADDRESS
+FdtMaxBytes:
+    .quad FDT_BYTES
 RunTag:
     .quad NT01_RUN_TAG
 
