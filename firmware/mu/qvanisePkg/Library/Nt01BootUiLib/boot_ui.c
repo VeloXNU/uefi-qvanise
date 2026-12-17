@@ -13,6 +13,18 @@
 #define COLOR_ACCENT 0x9be7c4U
 #define COLOR_ERROR 0xff958dU
 
+static uint32_t g_last_track_x = 0;
+static uint32_t g_last_track_y = 0;
+static uint32_t g_last_track_w = 0;
+static uint32_t g_last_track_h = 0;
+
+void boot_ui_get_last_track_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) {
+  if (x != NULL) *x = g_last_track_x;
+  if (y != NULL) *y = g_last_track_y;
+  if (w != NULL) *w = g_last_track_w;
+  if (h != NULL) *h = g_last_track_h;
+}
+
 typedef struct {
   char *data;
   size_t capacity;
@@ -403,7 +415,11 @@ int boot_ui_render_snapshot(const boot_ui_framebuffer *framebuffer,
   if (labels_y < next_y + gap) labels_y = next_y + gap;
   draw_stage_labels(fb, plan, state, wide_margin, labels_y, small);
   track_y = labels_y + BOOT_UI_CELL_H * small + gap;
-  track_height = max_u32(6, base * 3);
+  track_height = max_u32(6, base * 2);
+  g_last_track_x = wide_margin;
+  g_last_track_y = track_y;
+  g_last_track_w = wide_inner;
+  g_last_track_h = track_height;
   fill_rect(fb, (int32_t)wide_margin, (int32_t)track_y, wide_inner, track_height, COLOR_TRACK);
   if (progress != 0) {
     fill_rect(fb, (int32_t)wide_margin, (int32_t)track_y,

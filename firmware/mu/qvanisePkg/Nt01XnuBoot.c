@@ -7,7 +7,19 @@
 #include <Library/TimerLib.h>
 #include "Nt01VirtWdt.h"
 
-#if NT01_XNU_FAT_BYTES
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+#define NT01_BOOT_XNU 1
+#include <Library/PrintLib.h>
+#include "VeloUfsBlockIo.h"
+#include "VeloDsuDiscover.h"
+#include "VeloSpmiKey.h"
+#elif NT01_XNU_FAT_BYTES
+#define NT01_BOOT_XNU 1
+#else
+#define NT01_BOOT_XNU 0
+#endif
+
+#if NT01_BOOT_XNU
 #include <Library/BaseMemoryLib.h>
 #include <Library/DxeServicesLib.h>
 #include <Library/MemoryAllocationLib.h>
@@ -29,7 +41,11 @@ STATIC EFI_BLOCK_IO_MEDIA mMedia = {
   .ReadOnly = TRUE,
   .BlockSize = NT01_SECTOR_BYTES,
   .IoAlign = 1,
+#if NT01_XNU_FAT_BYTES
   .LastBlock = NT01_XNU_FAT_BYTES / NT01_SECTOR_BYTES - 1
+#else
+  .LastBlock = 0
+#endif
 };
 
 STATIC struct {
@@ -49,10 +65,13 @@ STATIC EFI_GUID mDarwinBootFile = {
 STATIC EFI_GUID mLoaderGuid = UNIXNU_LOADER_PROTOCOL_GUID;
 
 /* The diagnostic FV omits architectural services required to auto-dispatch
- * drivers without a DEPEX. Start only the RAM filesystem providers. */
+ * drivers without a DEPEX. Start only the filesystem providers. */
 STATIC EFI_GUID mRamFatProviders[] = {
   { 0xcd3bafb6, 0x50fb, 0x4fe8, { 0x8e, 0x4e, 0xab, 0x74, 0xd2, 0xc1, 0xa6, 0x00 } }, /* EnglishDxe */
   { 0x6b38f7b4, 0xad98, 0x40e9, { 0x90, 0x93, 0xac, 0xa2, 0xb5, 0xa2, 0x53, 0xc4 } }, /* DiskIoDxe */
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  { 0x1fa1f39e, 0xfeff, 0x4aae, { 0xbd, 0x7b, 0x38, 0xa0, 0x70, 0xa3, 0xb6, 0x09 } }, /* PartitionDxe */
+#endif
   { 0x961578fe, 0xb6b7, 0x44c3, { 0xaf, 0x35, 0x6b, 0xc7, 0x05, 0xcd, 0x2b, 0x1f } }  /* EnhancedFatDxe */
 };
 
@@ -66,6 +85,122 @@ Reset (EFI_BLOCK_IO_PROTOCOL *This, BOOLEAN Verification)
 
 STATIC UINT32 mReadMediaIdBad = 0;
 STATIC UINT32 mReadAlignBad   = 0;
+
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+#define VELO_MAX_DISKS 4
+typedef struct {
+  VELO_DSU_DISK  Disk;
+  CHAR8          PartName[32];
+  CHAR8          BootArg[32];
+  CHAR8          Label[48];
+} VELO_DISK_CANDIDATE;
+
+STATIC VELO_UFS_CTX        mVeloUfs;
+STATIC VELO_DSU_DISK       mVeloDsu;
+STATIC VELO_DISK_CANDIDATE mVeloDisks[VELO_MAX_DISKS];
+STATIC UINTN               mVeloDiskCount = 0;
+STATIC UINTN               mVeloActiveDiskIdx = 0;
+STATIC BOOLEAN             mVeloUseSlotB = FALSE;
+STATIC CHAR8               mVeloDefaultOsName[32] = "";
+STATIC CHAR8               mVeloActiveSlotStr[16] = "slot_a";
+STATIC CHAR8               mVeloDsuArg[32] = "dsu";
+
+typedef struct __attribute__((packed)) {
+  UINT32 Magic;
+  UINT32 Version;
+  UINT8  ActiveSlot;
+  UINT8  FallbackSlot;
+  UINT8  Status;
+  UINT8  TriesLeft;
+  UINT32 BootCount;
+  UINT32 RollbackCount;
+  UINT32 WdtBarkMs;
+  UINT32 WdtBiteMs;
+  UINT64 UpdatedEpoch;
+  CHAR8  SlotARelease[64];
+  CHAR8  SlotBRelease[64];
+  CHAR8  LastError[128];
+  UINT32 Crc32;
+} VELO_BOOT_STATE_DISK;
+
+STATIC UINT32
+VeloCrc32 (
+  IN CONST VOID  *Data,
+  IN UINTN       Len
+  )
+{
+  CONST UINT8  *P   = (CONST UINT8 *)Data;
+  UINT32       Crc  = 0xFFFFFFFFU;
+  UINTN        i;
+  UINTN        b;
+
+  for (i = 0U; i < Len; ++i) {
+    Crc ^= P[i];
+    for (b = 0U; b < 8U; ++b) {
+      UINT32  Mask = (UINT32)(-(INT32)(Crc & 1U));
+      Crc = (Crc >> 1) ^ (0xEDB88320U & Mask);
+    }
+  }
+  return ~Crc;
+}
+
+STATIC BOOLEAN
+VeloFileExists (
+  IN EFI_FILE_HANDLE  Root,
+  IN CHAR16           *Path
+  )
+{
+  EFI_FILE_HANDLE  F = NULL;
+  if (EFI_ERROR (Root->Open (Root, &F, Path, EFI_FILE_MODE_READ, 0ULL))) {
+    return FALSE;
+  }
+  F->Close (F);
+  return TRUE;
+}
+
+STATIC BOOLEAN
+VeloTryReadBootState (
+  IN  EFI_FILE_HANDLE  Root,
+  OUT BOOLEAN          *UseSlotBOut
+  )
+{
+  EFI_FILE_HANDLE       F   = NULL;
+  VELO_BOOT_STATE_DISK  St;
+  UINTN                 Sz  = sizeof (St);
+
+  if (EFI_ERROR (Root->Open (Root, &F, L"\\boot_state.bin", EFI_FILE_MODE_READ, 0ULL))) {
+    return FALSE;
+  }
+  if (EFI_ERROR (F->Read (F, &Sz, &St)) || (Sz != sizeof (St))) {
+    F->Close (F);
+    return FALSE;
+  }
+  F->Close (F);
+  if ((St.Magic != 0x564C4253U) || (St.Version != 1U) ||
+      (St.WdtBarkMs != 30000U) || (St.WdtBiteMs != 45000U) ||
+      (VeloCrc32 (&St, OFFSET_OF (VELO_BOOT_STATE_DISK, Crc32)) != St.Crc32)) {
+    return FALSE;
+  }
+  {
+    UINT8  Chosen = St.ActiveSlot;
+    if ((St.Status == 1U /* TRYING */ && St.TriesLeft == 0U) || (St.Status == 2U /* FAILED */)) {
+      Chosen = St.FallbackSlot;
+    }
+    *UseSlotBOut = (Chosen == 1U);
+#if NT01_FB_LOG
+    Nt01FbLog (
+      "VeloState act=%u fb=%u st=%u try=%u -> slot_%a",
+      St.ActiveSlot,
+      St.FallbackSlot,
+      St.Status,
+      St.TriesLeft,
+      *UseSlotBOut ? "b" : "a"
+      );
+#endif
+  }
+  return TRUE;
+}
+#endif
 
 STATIC EFI_STATUS EFIAPI
 Read (EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba, UINTN Bytes, VOID *Buffer)
@@ -89,8 +224,12 @@ Read (EFI_BLOCK_IO_PROTOCOL *This, UINT32 MediaId, EFI_LBA Lba, UINTN Bytes, VOI
     return EFI_INVALID_PARAMETER;
   }
 
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  return VeloDsuRead512 (&mVeloUfs, &mVeloDsu, (UINT64)Lba, (UINT32)(Bytes / NT01_SECTOR_BYTES), Buffer);
+#else
   CopyMem (Buffer, (CONST VOID *)(UINTN)(NT01_XNU_FAT_BASE + Lba * NT01_SECTOR_BYTES), Bytes);
   return EFI_SUCCESS;
+#endif
 }
 
 STATIC EFI_STATUS EFIAPI
@@ -386,6 +525,260 @@ Nt01RecordInitrd (
   WriteBackDataCacheRange ((VOID *)(UINTN)0xd7e9a000ULL, 24);
 }
 
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+STATIC VOID
+VeloFallbackToAndroid (
+  IN CONST CHAR8  *Reason
+  )
+{
+  Nt01FbLog ("%a -> rebooting to Android", (Reason != NULL) ? Reason : "No DSU");
+#if NT01_FB_LOGO
+  VeloBootUiShowFallbackError (Reason);
+#endif
+  MicroSecondDelay (1500000ULL);
+  Nt01PlatformResetCold ();
+}
+
+STATIC BOOLEAN
+VeloAsciiContainsI (
+  IN CONST CHAR8  *Haystack,
+  IN CONST CHAR8  *Needle
+  )
+{
+  UINTN  i, j;
+  if ((Haystack == NULL) || (Needle == NULL) || (Needle[0] == '\0')) return FALSE;
+  for (i = 0; Haystack[i] != '\0'; ++i) {
+    for (j = 0; Needle[j] != '\0'; ++j) {
+      CHAR8  a = Haystack[i + j];
+      CHAR8  b = Needle[j];
+      if (a == '\0') break;
+      if (a >= 'A' && a <= 'Z') a = (CHAR8)(a + ('a' - 'A'));
+      if (b >= 'A' && b <= 'Z') b = (CHAR8)(b + ('a' - 'A'));
+      if (a != b) break;
+    }
+    if (Needle[j] == '\0') return TRUE;
+  }
+  return FALSE;
+}
+
+STATIC VOID
+VeloReadTomlTitle (
+  IN  EFI_FILE_HANDLE  Root,
+  OUT CHAR8            *Out,
+  IN  UINTN            OutMax
+  )
+{
+  EFI_FILE_HANDLE  F = NULL;
+  CHAR8            Buf[512];
+  UINTN            Sz = sizeof (Buf) - 1U;
+  UINTN            i;
+
+  if ((Out == NULL) || (OutMax == 0U)) return;
+  if (EFI_ERROR (Root->Open (Root, &F, L"\\EFI\\UniXNU\\unixnu.toml", EFI_FILE_MODE_READ, 0ULL))) {
+    return;
+  }
+  ZeroMem (Buf, sizeof (Buf));
+  if (!EFI_ERROR (F->Read (F, &Sz, Buf))) {
+    for (i = 0; i + 8U < Sz; ++i) {
+      if (AsciiStrnCmp (Buf + i, "title", 5U) == 0) {
+        UINTN  p = i + 5U;
+        while (p < Sz && (Buf[p] == ' ' || Buf[p] == '\t' || Buf[p] == '=')) p++;
+        if (p < Sz && Buf[p] == '"') {
+          UINTN  k = 0;
+          p++;
+          while (p < Sz && Buf[p] != '"' && Buf[p] != '\r' && Buf[p] != '\n' && k + 1U < OutMax) {
+            Out[k++] = Buf[p++];
+          }
+          Out[k] = '\0';
+          break;
+        }
+      }
+    }
+  }
+  F->Close (F);
+}
+
+STATIC VOID
+VeloTryReadDefaultOs (
+  IN  EFI_FILE_HANDLE  Root,
+  OUT CHAR8            *Out,
+  IN  UINTN            OutMax
+  )
+{
+  EFI_FILE_HANDLE  F = NULL;
+  CHAR8            Buf[32];
+  UINTN            Sz = sizeof (Buf) - 1U;
+  UINTN            k = 0;
+
+  if ((Out == NULL) || (OutMax == 0U)) return;
+  if (EFI_ERROR (Root->Open (Root, &F, L"\\default_os.txt", EFI_FILE_MODE_READ, 0ULL))) {
+    return;
+  }
+  ZeroMem (Buf, sizeof (Buf));
+  if (!EFI_ERROR (F->Read (F, &Sz, Buf))) {
+    while (k < Sz && k + 1U < OutMax && Buf[k] != '\r' && Buf[k] != '\n' && Buf[k] != ' ') {
+      Out[k] = Buf[k];
+      k++;
+    }
+    Out[k] = '\0';
+  }
+  F->Close (F);
+}
+
+STATIC VOID
+VeloScanCurrentDiskHandles (
+  OUT EFI_HANDLE  *SlotAOut,
+  OUT EFI_HANDLE  *SlotBOut,
+  OUT EFI_HANDLE  *GenericOut,
+  IN OUT CHAR8    *LabelBuf,
+  IN  UINTN       LabelMax
+  )
+{
+  EFI_HANDLE  *FsHandles = NULL;
+  UINTN       FsCount = 0;
+
+  *SlotAOut   = NULL;
+  *SlotBOut   = NULL;
+  *GenericOut = NULL;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &FsCount, &FsHandles)) ||
+      (FsHandles == NULL)) {
+    return;
+  }
+  Nt01DxeCheckpoint (0x21c, (UINT32)FsCount);
+  for (UINTN Idx = 0; Idx < FsCount; ++Idx) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *CandFs = NULL;
+    EFI_FILE_HANDLE                   CandRoot = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (FsHandles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&CandFs)) ||
+        (CandFs == NULL) || EFI_ERROR (CandFs->OpenVolume (CandFs, &CandRoot)) || (CandRoot == NULL)) {
+      continue;
+    }
+    (VOID)VeloTryReadBootState (CandRoot, &mVeloUseSlotB);
+    VeloTryReadDefaultOs (CandRoot, mVeloDefaultOsName, sizeof (mVeloDefaultOsName));
+    if (VeloFileExists (CandRoot, L"\\EFI\\UniXNU\\Payloads\\kernel.macho")) {
+      if ((LabelBuf != NULL) && (LabelBuf[0] == '\0')) {
+        VeloReadTomlTitle (CandRoot, LabelBuf, LabelMax);
+      }
+      if (VeloFileExists (CandRoot, L"\\slot_b.tag")) {
+        *SlotBOut = FsHandles[Idx];
+      } else if (VeloFileExists (CandRoot, L"\\slot_a.tag")) {
+        *SlotAOut = FsHandles[Idx];
+      } else if (*GenericOut == NULL) {
+        *GenericOut = FsHandles[Idx];
+      }
+    }
+    CandRoot->Close (CandRoot);
+  }
+  gBS->FreePool (FsHandles);
+}
+
+STATIC VOID
+VeloRunDualBootPicker (
+  IN  CONST CHAR8  *ActiveSlotStr,
+  IN  UINT32       OsCount,
+  IN  CONST CHAR8  *OsLabels[4],
+  IN  CONST CHAR8  *OsSlots[4],
+  IN  UINT32       DefaultOsIdx,
+  OUT UINT32       *PickedOsIdxOut
+  )
+{
+  VELO_KEY_STATE  Keys;
+  CONST UINT32    TickMs           = 50U;
+  CONST UINT32    TotalMs          = 3000U;
+  CONST UINT32    MaxInteractiveMs = 15000U;
+  CONST UINT32    EffectiveOs      = (OsCount > 4U) ? 4U : OsCount;
+  CONST UINT32    ChoiceCount      = EffectiveOs + 1U;
+  UINT32          RemainMs         = TotalMs;
+  UINT32          ElapsedMs        = 0U;
+  UINT32          WdtAccMs         = 0U;
+  UINT32          ChoiceIdx        = (DefaultOsIdx < EffectiveOs) ? DefaultOsIdx : 0U;
+  BOOLEAN         Dirty            = TRUE;
+
+  VeloKeyInit (&Keys);
+
+  for (;;) {
+    UINT32         Edges;
+    EFI_INPUT_KEY  Key;
+
+    if (Dirty || (RemainMs == 0U) || ((RemainMs % 200U) == 0U)) {
+#if NT01_FB_LOGO
+      VeloBootUiShowPicker (ActiveSlotStr, EffectiveOs, OsLabels, OsSlots, ChoiceIdx, TotalMs, RemainMs);
+#endif
+      Dirty = FALSE;
+    }
+
+    if (RemainMs == 0U || ElapsedMs >= MaxInteractiveMs) {
+      break;
+    }
+
+    MicroSecondDelay ((UINT64)TickMs * 1000ULL);
+    ElapsedMs += TickMs;
+    WdtAccMs  += TickMs;
+    if (WdtAccMs >= 1000U) {
+      WdtAccMs = 0U;
+      Nt01VirtWdtPet ();
+    }
+
+    Edges = VeloKeyPollEdges (&Keys);
+    if ((Edges & VELO_KEY_VOL_DN) != 0U) {
+      ChoiceIdx = (ChoiceIdx + 1U) % ChoiceCount;
+      RemainMs = TotalMs;
+      Dirty = TRUE;
+    } else if ((Edges & VELO_KEY_VOL_UP) != 0U) {
+      ChoiceIdx = (ChoiceIdx + ChoiceCount - 1U) % ChoiceCount;
+      RemainMs = TotalMs;
+      Dirty = TRUE;
+    }
+    if ((Edges & VELO_KEY_POWER) != 0U) {
+      break;
+    }
+
+    if ((gST != NULL) && (gST->ConIn != NULL)) {
+      if (!EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Key))) {
+        if (Key.ScanCode == SCAN_DOWN) {
+          ChoiceIdx = (ChoiceIdx + 1U) % ChoiceCount;
+          RemainMs = TotalMs;
+          Dirty = TRUE;
+        } else if (Key.ScanCode == SCAN_UP) {
+          ChoiceIdx = (ChoiceIdx + ChoiceCount - 1U) % ChoiceCount;
+          RemainMs = TotalMs;
+          Dirty = TRUE;
+        } else if ((Key.UnicodeChar >= L'1') && (Key.UnicodeChar <= (CHAR16)(L'0' + ChoiceCount))) {
+          ChoiceIdx = (UINT32)(Key.UnicodeChar - L'1');
+          RemainMs = TotalMs;
+          Dirty = TRUE;
+        } else if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.UnicodeChar == L' ')) {
+          break;
+        }
+      }
+    }
+
+    if (!Dirty) {
+      RemainMs = (RemainMs > TickMs) ? (RemainMs - TickMs) : 0U;
+    }
+  }
+
+  {
+    CONST BOOLEAN  SelectAndroid = (ChoiceIdx + 1U >= ChoiceCount);
+    if (PickedOsIdxOut != NULL) {
+      *PickedOsIdxOut = ChoiceIdx;
+    }
+    Nt01FbLog (
+      "VeloBoot target=%a idx=%u slot=%a",
+      SelectAndroid ? "android" : "dsu",
+      ChoiceIdx,
+      ActiveSlotStr
+      );
+    if (SelectAndroid) {
+#if NT01_FB_LOGO
+      VeloBootUiShowPicker (ActiveSlotStr, EffectiveOs, OsLabels, OsSlots, ChoiceCount - 1U, TotalMs, 0U);
+#endif
+      MicroSecondDelay (250000ULL);
+      Nt01PlatformResetCold ();
+    }
+  }
+}
+#endif
+
 EFI_STATUS
 Nt01XnuBoot (EFI_HANDLE Parent)
 {
@@ -399,6 +792,56 @@ Nt01XnuBoot (EFI_HANDLE Parent)
   if (EFI_ERROR (Status)) {
     return Status;
   }
+
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  Nt01FbStage ("VELOBOOT", "SCANNING UFS DSU");
+  Status = VeloUfsInit (&mVeloUfs);
+  if (EFI_ERROR (Status)) {
+    VeloFallbackToAndroid ("VeloUfs storage init failed");
+    return Status;
+  }
+  {
+    CONST CHAR8  *PartNames[2] = { "userdata_gsi", "system_gsi" };
+    UINTN         p;
+
+    mVeloDiskCount = 0;
+    for (p = 0; (p < 2U) && (mVeloDiskCount < VELO_MAX_DISKS); ++p) {
+      VELO_DISK_CANDIDATE  *Cand = &mVeloDisks[mVeloDiskCount];
+      ZeroMem (Cand, sizeof (*Cand));
+      Status = VeloDsuDiscover (&mVeloUfs, "veloboot", PartNames[p], TRUE, &Cand->Disk);
+      if (EFI_ERROR (Status)) {
+        Status = VeloDsuDiscover (&mVeloUfs, NULL, PartNames[p], TRUE, &Cand->Disk);
+      }
+      if (!EFI_ERROR (Status)) {
+        AsciiStrCpyS (Cand->PartName, sizeof (Cand->PartName), PartNames[p]);
+        if (AsciiStrCmp (PartNames[p], "userdata_gsi") == 0) {
+          AsciiStrCpyS (Cand->BootArg, sizeof (Cand->BootArg), Cand->Disk.SlotName);
+        } else {
+          AsciiSPrint (Cand->BootArg, sizeof (Cand->BootArg), "%a:%a", Cand->Disk.SlotName, PartNames[p]);
+        }
+        mVeloDiskCount++;
+      }
+    }
+  }
+  if (mVeloDiskCount > 0) {
+    mVeloActiveDiskIdx = 0;
+    CopyMem (&mVeloDsu, &mVeloDisks[0].Disk, sizeof (mVeloDsu));
+    AsciiStrCpyS (mVeloDsuArg, sizeof (mVeloDsuArg), mVeloDisks[0].BootArg);
+    Status = EFI_SUCCESS;
+  } else {
+    VELO_DSU_DISK  ProbeDisk;
+    if (!EFI_ERROR (VeloDsuDiscover (&mVeloUfs, NULL, "userdata_gsi", FALSE, &ProbeDisk)) ||
+        !EFI_ERROR (VeloDsuDiscover (&mVeloUfs, NULL, "system_gsi", FALSE, &ProbeDisk))) {
+      Nt01FbLog ("VeloDsu found %a (unpartitioned, no GPT)", ProbeDisk.SlotName);
+      VeloFallbackToAndroid ("DSU exists but has no VeloBoot GPT");
+    } else {
+      Nt01FbLog ("VeloDsu discovery failed: %r", Status);
+      VeloFallbackToAndroid ("No VeloBoot DSU partition found");
+    }
+    return EFI_NOT_FOUND;
+  }
+  mMedia.LastBlock = ((mVeloDsu.TotalBlocks4k - mVeloDsu.GptBase4k) << 3) - 1ULL;
+#endif
 
   Status = gBS->InstallMultipleProtocolInterfaces (
     &Volume, &gEfiDevicePathProtocolGuid, &mPath, &gEfiBlockIoProtocolGuid, &mBlock, NULL
@@ -441,43 +884,133 @@ Nt01XnuBoot (EFI_HANDLE Parent)
       }
     }
   }
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  EFI_HANDLE   SlotA = NULL;
+  EFI_HANDLE   SlotB = NULL;
+  EFI_HANDLE   Generic = NULL;
+  UINT32       PickedOsIdx = 0U;
+  UINT32       DefaultOsIdx = 0U;
+  CONST CHAR8  *OsLabels[4] = {};
+  CONST CHAR8  *OsSlots[4] = {};
+#endif
   Status = gBS->HandleProtocol (Volume, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&FileSystem);
   Nt01DxeCheckpoint (0x1e4, 0x4e543093);
   Nt01DxeCheckpoint (0x1e8, (UINT32)Status);
   if (EFI_ERROR (Status) || (FileSystem == NULL)) {
-    /*
-     * EnhancedFatDxe installs SimpleFileSystem on a child handle it creates,
-     * not on the controller handle.  Locate the SFSP handle directly and hand
-     * that handle to DarwinBoot as the volume.
-     */
-    EFI_HANDLE  *FsHandles = NULL;
-    UINTN       FsCount = 0;
-    EFI_STATUS  LocateStatus = gBS->LocateHandleBuffer (
-                                     ByProtocol,
-                                     &gEfiSimpleFileSystemProtocolGuid,
-                                     NULL,
-                                     &FsCount,
-                                     &FsHandles
-                                     );
-    Nt01DxeCheckpoint (0x21c, (UINT32)FsCount);
     FileSystem = NULL;
-    if (!EFI_ERROR (LocateStatus) && (FsCount > 0) && (FsHandles != NULL)) {
-      EFI_STATUS  FsStatus = gBS->HandleProtocol (FsHandles[0], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&FileSystem);
-      Nt01DxeCheckpoint (0x23c, (UINT32)FsStatus);
-      if (!EFI_ERROR (FsStatus) && (FileSystem != NULL)) {
-        Volume = FsHandles[0];
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+    VeloScanCurrentDiskHandles (&SlotA, &SlotB, &Generic, mVeloDisks[0].Label, sizeof (mVeloDisks[0].Label));
+    if (mVeloDiskCount > 1U) {
+      for (UINTN di = 1; di < mVeloDiskCount; ++di) {
+        EFI_HANDLE  TmpA = NULL, TmpB = NULL, TmpG = NULL;
+        gBS->DisconnectController (Volume, NULL, NULL);
+        CopyMem (&mVeloDsu, &mVeloDisks[di].Disk, sizeof (mVeloDsu));
+        mMedia.MediaId++;
+        mMedia.LastBlock = ((mVeloDsu.TotalBlocks4k - mVeloDsu.GptBase4k) << 3) - 1ULL;
+        gBS->ConnectController (Volume, NULL, NULL, TRUE);
+        VeloScanCurrentDiskHandles (&TmpA, &TmpB, &TmpG, mVeloDisks[di].Label, sizeof (mVeloDisks[di].Label));
+      }
+      gBS->DisconnectController (Volume, NULL, NULL);
+      CopyMem (&mVeloDsu, &mVeloDisks[0].Disk, sizeof (mVeloDsu));
+      mMedia.MediaId++;
+      mMedia.LastBlock = ((mVeloDsu.TotalBlocks4k - mVeloDsu.GptBase4k) << 3) - 1ULL;
+      gBS->ConnectController (Volume, NULL, NULL, TRUE);
+      VeloScanCurrentDiskHandles (&SlotA, &SlotB, &Generic, NULL, 0U);
+    }
+    for (UINTN di = 0; di < mVeloDiskCount && di < 4U; ++di) {
+      if (mVeloDisks[di].Label[0] == '\0') {
+        AsciiStrCpyS (mVeloDisks[di].Label, sizeof (mVeloDisks[di].Label), mVeloDisks[di].PartName);
+      }
+      OsLabels[di] = mVeloDisks[di].Label;
+      OsSlots[di]  = mVeloDisks[di].BootArg;
+      if (mVeloDefaultOsName[0] != '\0') {
+        if ((AsciiStrCmp (mVeloDefaultOsName, mVeloDisks[di].BootArg) == 0) ||
+            (AsciiStrCmp (mVeloDefaultOsName, mVeloDisks[di].PartName) == 0) ||
+            VeloAsciiContainsI (mVeloDisks[di].Label, mVeloDefaultOsName) ||
+            ((mVeloDefaultOsName[0] >= '0') && ((UINTN)(mVeloDefaultOsName[0] - '0') == di))) {
+          DefaultOsIdx = (UINT32)di;
+        }
       }
     }
-    if (FsHandles != NULL) {
-      gBS->FreePool (FsHandles);
+    Nt01FbLog ("VeloBoot disks=%u def=%u (%a)", (UINT32)mVeloDiskCount, DefaultOsIdx, mVeloDefaultOsName);
+#else
+    {
+      EFI_HANDLE  *FsHandles = NULL;
+      UINTN       FsCount = 0;
+      EFI_STATUS  LocateStatus = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &FsCount, &FsHandles);
+      Nt01DxeCheckpoint (0x21c, (UINT32)FsCount);
+      if (!EFI_ERROR (LocateStatus) && (FsCount > 0) && (FsHandles != NULL)) {
+        EFI_STATUS  FsStatus = gBS->HandleProtocol (FsHandles[0], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&FileSystem);
+        Nt01DxeCheckpoint (0x23c, (UINT32)FsStatus);
+        if (!EFI_ERROR (FsStatus) && (FileSystem != NULL)) {
+          Volume = FsHandles[0];
+        }
+      }
+      if (FsHandles != NULL) {
+        gBS->FreePool (FsHandles);
+      }
     }
+#endif
   }
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  if ((SlotA == NULL) && (SlotB == NULL) && (Generic == NULL) && (mVeloDiskCount == 0U) && (FileSystem == NULL)) {
+    VeloFallbackToAndroid ("No bootable DSU slot FAT32 found");
+    return EFI_NOT_FOUND;
+  }
+  VeloRunDualBootPicker (
+    mVeloActiveSlotStr,
+    (UINT32)mVeloDiskCount,
+    OsLabels,
+    OsSlots,
+    DefaultOsIdx,
+    &PickedOsIdx
+    );
+  if ((FileSystem == NULL) && (PickedOsIdx < mVeloDiskCount) && (PickedOsIdx != mVeloActiveDiskIdx)) {
+    mVeloActiveDiskIdx = PickedOsIdx;
+    gBS->DisconnectController (Volume, NULL, NULL);
+    CopyMem (&mVeloDsu, &mVeloDisks[PickedOsIdx].Disk, sizeof (mVeloDsu));
+    AsciiStrCpyS (mVeloDsuArg, sizeof (mVeloDsuArg), mVeloDisks[PickedOsIdx].BootArg);
+    mMedia.MediaId++;
+    mMedia.LastBlock = ((mVeloDsu.TotalBlocks4k - mVeloDsu.GptBase4k) << 3) - 1ULL;
+    gBS->ConnectController (Volume, NULL, NULL, TRUE);
+    VeloScanCurrentDiskHandles (&SlotA, &SlotB, &Generic, NULL, 0U);
+    Nt01FbLog ("VeloBoot switched disk to %a (%a)", mVeloDisks[PickedOsIdx].PartName, mVeloDsuArg);
+  }
+  if (FileSystem == NULL) {
+    EFI_HANDLE  Picked = NULL;
+    if (mVeloUseSlotB && (SlotB != NULL)) {
+      Picked = SlotB;
+      AsciiStrCpyS (mVeloActiveSlotStr, sizeof (mVeloActiveSlotStr), "slot_b");
+    } else if (SlotA != NULL) {
+      Picked = SlotA;
+      AsciiStrCpyS (mVeloActiveSlotStr, sizeof (mVeloActiveSlotStr), "slot_a");
+    } else if (SlotB != NULL) {
+      Picked = SlotB;
+      AsciiStrCpyS (mVeloActiveSlotStr, sizeof (mVeloActiveSlotStr), "slot_b");
+    } else {
+      Picked = Generic;
+    }
+    if (Picked != NULL) {
+      EFI_STATUS  FsStatus = gBS->HandleProtocol (Picked, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&FileSystem);
+      Nt01DxeCheckpoint (0x23c, (UINT32)FsStatus);
+      if (!EFI_ERROR (FsStatus) && (FileSystem != NULL)) {
+        Volume = Picked;
+      }
+    }
+    Nt01FbLog ("VeloBoot sel=%a slot=%a", mVeloDsuArg, mVeloActiveSlotStr);
+  }
+  if (FileSystem == NULL) {
+    VeloFallbackToAndroid ("Selected DSU slot FAT32 missing");
+    return EFI_NOT_FOUND;
+  }
+#else
   if (FileSystem == NULL) {
     return EFI_NOT_FOUND;
   }
+#endif
 
   Nt01FbStage ("PAYLOAD", "KERNEL INPUTS READY");
-  Nt01FbLog ("RAM FAT filesystem ready");
+  Nt01FbLog ("Boot filesystem ready");
   UNIXNU_LOADER_PROTOCOL *Loader = NULL;
   Status = StartDarwinBoot (Parent, &Loader);
   Nt01DxeCheckpoint (0x1ac, 0x4e543073);
@@ -526,11 +1059,19 @@ Nt01XnuBoot (EFI_HANDLE Parent)
     Print (L"NT01: initrd base=%lx size=%lx\n", (UINT64)(UINTN)Initrd, (UINT64)InitrdSize);
     Nt01RecordInitrd ((UINT64)(UINTN)Initrd, (UINT64)InitrdSize);
   }
+  CHAR16  *BaseArgs = (TomlBootArgs != NULL) ? TomlBootArgs : mDefaultBootArgs;
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  CHAR16  *FinalArgs = AllocateZeroPool (4096U);
+  if (FinalArgs != NULL) {
+    UnicodeSPrint (FinalArgs, 4096U, L"%s velo_slot=%a velo_dsu=%a", BaseArgs, mVeloActiveSlotStr, mVeloDsuArg);
+    BaseArgs = FinalArgs;
+  }
+#endif
   UNIXNU_LOADER_BOOT_REQUEST Request = {
     .Volume = Volume,
     .KernelPath = L"\\EFI\\UniXNU\\Payloads\\kernel.macho",
-    .BootArgs = (TomlBootArgs != NULL) ? TomlBootArgs : mDefaultBootArgs
-    , .Ramdisk = Initrd,
+    .BootArgs = BaseArgs,
+    .Ramdisk = Initrd,
     .RamdiskSize = InitrdSize
   };
   Print (L"NT01: handing RAM kernel to DarwinBoot\n");

@@ -43,6 +43,18 @@ static EFI_MEMORY_REGION_DESCRIPTOR mRegions[] = {
     AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE },
   { "GIC Redistributors", 0x17180000, 0x200000,
     AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE },
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  { "Qcom UFS HC", 0x01d80000, 0x30000,
+    AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE },
+  { "Qcom APPS SMMU", 0x15000000, 0x100000,
+    AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE },
+  { "Qcom SPMI Core", 0x0c400000, 0x3000,
+    AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE },
+  { "Qcom SPMI Cnfg", 0x0c42d000, 0x4000,
+    AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE },
+  { "Qcom SPMI Obsrvr", 0x0c440000, 0x80000,
+    AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE },
+#endif
 #include "UsbKnownRegions.inc"
 };
 

@@ -20,7 +20,15 @@ int boot_ui_init(boot_ui_context *context) {
 int boot_ui_log(boot_ui_context *context, const char *text) {
   size_t slot;
   size_t length;
+  size_t index;
   if (context == NULL || text == NULL || text[0] == '\0') {
+    return BOOT_UI_ERROR_INVALID_ARGUMENT;
+  }
+  length = strlen(text);
+  while (length > 0 && ((unsigned char)text[length - 1] <= ' ' || (unsigned char)text[length - 1] > 126)) {
+    --length;
+  }
+  if (length == 0) {
     return BOOT_UI_ERROR_INVALID_ARGUMENT;
   }
   if (context->log_count < BOOT_UI_LOG_CAPACITY) {
@@ -30,9 +38,11 @@ int boot_ui_log(boot_ui_context *context, const char *text) {
     slot = context->log_head;
     context->log_head = (context->log_head + 1) % BOOT_UI_LOG_CAPACITY;
   }
-  length = strlen(text);
   if (length >= BOOT_UI_LOG_MESSAGE_BYTES) length = BOOT_UI_LOG_MESSAGE_BYTES - 1;
-  memcpy(context->log_storage[slot], text, length);
+  for (index = 0; index < length; ++index) {
+    unsigned char ch = (unsigned char)text[index];
+    context->log_storage[slot][index] = (ch >= 32 && ch <= 126) ? (char)ch : ' ';
+  }
   context->log_storage[slot][length] = '\0';
   reorder_logs(context);
   return BOOT_UI_OK;

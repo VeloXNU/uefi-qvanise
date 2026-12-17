@@ -91,6 +91,7 @@ int boot_ui_render(const boot_ui_framebuffer *framebuffer,
                    const boot_ui_state *state);
 
 const char *boot_ui_result_string(int result);
+void boot_ui_get_last_track_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h);
 
 #ifdef __cplusplus
 }

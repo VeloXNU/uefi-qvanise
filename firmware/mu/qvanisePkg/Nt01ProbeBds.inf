@@ -11,6 +11,12 @@
   Nt01ProbeBds.c
   Nt01VirtWdt.c
   Nt01XnuBoot.c
+  VeloUfsBlockIo.c
+  VeloUfsBlockIo.h
+  VeloDsuDiscover.c
+  VeloDsuDiscover.h
+  VeloSpmiKey.c
+  VeloSpmiKey.h
 
 [Packages]
   MdePkg/MdePkg.dec

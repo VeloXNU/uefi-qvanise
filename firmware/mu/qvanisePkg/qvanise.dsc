@@ -69,6 +69,9 @@
   EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
   MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
 !if $(NT01_XNU_FIRSTENTRY) == 1
+!if $(NT01_VELOBOOT) == 1
+  MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+!endif
   MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
   FatPkg/EnhancedFatDxe/Fat.inf
   MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf

@@ -16,6 +16,8 @@ else
   kit=$(realpath "$src/..")
   if [ ! -d "$kit/vendor" ] && [ -d "$kit/../../vendor" ]; then
     kit=$(realpath "$kit/../..")
+  elif [ ! -d "$kit/vendor" ] && [ -d "$kit/../../../vendor" ]; then
+    kit=$(realpath "$kit/../../..")
   fi
 fi
 
@@ -45,7 +47,11 @@ cp "$d/darwin-root/build/DarwinBoot/DEBUG_CLANGPDB/AARCH64/DarwinBoot.efi" "$d/r
 export PYTHONPATH="$(realpath "$vendor/unixnu-core/scripts")"
 export NT01_ALLOW_CAPTURED_RAM=1
 export NT01_UNIXNU_CORE="$(realpath "$vendor/unixnu-core")"
-export NT01_XNU_FAT="$(realpath "$vendor/bootstrap-fat")"
+if [ "${NT01_VELOBOOT:-0}" != 1 ]; then
+  export NT01_XNU_FAT="$(realpath "$vendor/bootstrap-fat")"
+else
+  unset NT01_XNU_FAT || true
+fi
 export NT01_DARWINBOOT_EFI="$d/release/DarwinBoot.efi"
 export NT01_FB_LOG=1 NT01_FB_LOGO=1 NT01_BDS_SPLASH=0 NT01_BDS_SPLASH_BARS=0
 export NT01_BDS_WDT_SMC=0 NT01_BDS_TIMER=0 NT01_RAMCON_MAP=1
@@ -55,9 +61,11 @@ bash "$src/board/scripts/build-mu-diagnostics.sh" \
   "$d/uefi" "$(realpath "$vendor/capture-nt01-1.0.31")" "$src/layout.toml" "$d/output" \
   > "$d/firmware.log" 2>&1
 
-cmp "$(realpath "$vendor/reference-layout-h")" "$d/output/platform/qvanisePkg/DiagnosticLayout.h"
 build="$d/uefi/Build/qvaniseXnuFirstEntry/RELEASE_CLANGPDB"
 cp "$build/FV/"{FVMAIN_COMPACT.Fv.map,SILICIUM_UEFI.fd} "$build/AARCH64/Nt01ProbeBds.efi" "$d/release/"
-cp "$d/output/first-entry-inputs.json" "$d/release/baseline-inputs.json"
-NT01_FV_BASELINE="$(realpath "$vendor/reference-fv-baseline")" python3 "$src/verify-fv.py" "$d/release" > "$d/release/fv-proof.json"
+if [ "${NT01_VELOBOOT:-0}" != 1 ]; then
+  cmp "$(realpath "$vendor/reference-layout-h")" "$d/output/platform/qvanisePkg/DiagnosticLayout.h"
+  cp "$d/output/first-entry-inputs.json" "$d/release/baseline-inputs.json"
+  NT01_FV_BASELINE="$(realpath "$vendor/reference-fv-baseline")" python3 "$src/verify-fv.py" "$d/release" > "$d/release/fv-proof.json"
+fi
 (cd "$d/release" && sha256sum DarwinBoot.efi Nt01ProbeBds.efi SILICIUM_UEFI.fd FVMAIN_COMPACT.Fv.map > SHA256SUMS)

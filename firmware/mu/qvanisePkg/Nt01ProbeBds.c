@@ -13,6 +13,14 @@
 #include "Nt01VirtWdt.h"
 #include "Nt01XnuBoot.h"
 #include "Nt01FbLog.h"
+
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+#define NT01_BOOT_XNU 1
+#elif NT01_XNU_FAT_BYTES
+#define NT01_BOOT_XNU 1
+#else
+#define NT01_BOOT_XNU 0
+#endif
 #define QUL_USE_EDK2_TYPES 1
 #include "QulFwLog.h"
 #include <Library/PrintLib.h>
@@ -633,7 +641,7 @@ ProbeBdsEntry (IN EFI_BDS_ARCH_PROTOCOL *This)
   WriteBackDataCacheRange ((VOID *)(UINTN)(NT01_CHECKPOINT_BASE + 0x108), sizeof (UINT32));
   gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, Nt01BdsSecNotify, NULL, &mSecPetEvent);
   gBS->SetTimer (mSecPetEvent, TimerPeriodic, NT01_PET_PERIOD);
-#if !NT01_XNU_FAT_BYTES
+#if !NT01_BOOT_XNU
   CpuDeadLoop ();
 #endif
 #elif NT01_BDS_WDT_PET
@@ -655,7 +663,7 @@ ProbeBdsEntry (IN EFI_BDS_ARCH_PROTOCOL *This)
   // first-entry builds fall through to Nt01XnuBoot instead of stopping.
   *(volatile UINT32 *)(UINTN)(NT01_CHECKPOINT_BASE + 0x108) = 0x4e543043;
   WriteBackDataCacheRange ((VOID *)(UINTN)(NT01_CHECKPOINT_BASE + 0x108), sizeof (UINT32));
-#if !NT01_XNU_FAT_BYTES
+#if !NT01_BOOT_XNU
   CpuDeadLoop ();
 #endif
 #endif
@@ -696,7 +704,7 @@ ProbeBdsEntry (IN EFI_BDS_ARCH_PROTOCOL *This)
    * and would paint black over the magenta evidence mark before it can be
    * photographed.  The probe remains in the FV for a separate diagnostic run.
    */
-#if NT01_XNU_FAT_BYTES
+#if NT01_BOOT_XNU
   Nt01PublishReservedRange ("Display Reserved", 0xe3940000, 0x2b00000, mNt01BackBuffer[3],
                             mNt01BackBuffer[4], &mNt01BackBufferGuid, mNt01BackBuffer);
   Nt01PublishReservedRange ("RAMCON reservation", 0xd7e00000, 0x200000, mTraceRecord[2],
@@ -720,9 +728,13 @@ Nt01ProbeBdsInitialize (IN EFI_HANDLE ImageHandle, IN EFI_SYSTEM_TABLE *SystemTa
   Nt01GuardMark (0, 0x4e54311c, *(volatile UINT32 *)(UINTN)(NT01_CHECKPOINT_BASE + 0x1f0), 0, 0, 0, 0);
 #if NT01_FB_LOG
   Nt01FbInit ();
+#if defined(NT01_VELOBOOT) && NT01_VELOBOOT
+  Nt01FbLog ("VeloBoot Mini-UEFI started");
+#else
   Nt01FbLog ("fastboot boot received");
   Nt01FbLog ("A5 firmware FB_LOG=%u FB_LOGO=%u", NT01_FB_LOG, NT01_FB_LOGO);
   Nt01FbLog ("run-tag=0x%08x", *(volatile UINT32 *)(UINTN)(NT01_CHECKPOINT_BASE + 0x1f0));
+#endif
   Nt01FbLog ("WDT BARK=30s BITE=45s");
   Nt01FbLog ("display reserved %ux%u pitch=%u", mFbWidth, mFbHeight, mFbPitch);
 #elif NT01_FB_LOGO

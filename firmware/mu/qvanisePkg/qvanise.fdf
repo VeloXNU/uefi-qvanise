@@ -81,6 +81,9 @@ APRIORI DXE {
   !include $(NT01_USB_VENDOR_FDF)
 !endif
 !if $(NT01_XNU_FIRSTENTRY) == 1
+!if $(NT01_VELOBOOT) == 1
+  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+!endif
   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
   INF FatPkg/EnhancedFatDxe/Fat.inf
   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
